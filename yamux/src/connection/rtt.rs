@@ -20,38 +20,57 @@ use crate::frame::{header::Ping, Frame};
 
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Result of checking the ping/RTT state.
+pub(crate) enum RttAction {
+    /// Nothing to do.
+    None,
+    /// A ping frame should be sent.
+    SendPing(Frame<Ping>),
+    /// The ping timed out without receiving a pong.
+    PingTimeout,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Rtt(Arc<Mutex<RttInner>>);
 
 impl Rtt {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(ping_timeout: Option<Duration>) -> Self {
         Self(Arc::new(Mutex::new(RttInner {
             rtt: None,
+            ping_timeout,
             state: RttState::Waiting {
                 next: Instant::now(),
             },
         })))
     }
 
-    pub(crate) fn next_ping(&mut self) -> Option<Frame<Ping>> {
-        let state = &mut self.0.lock().state;
+    pub(crate) fn next_ping(&mut self) -> RttAction {
+        let inner = &mut self.0.lock();
 
-        match state {
-            RttState::AwaitingPong { .. } => return None,
+        match inner.state {
+            RttState::AwaitingPong { sent_at, .. } => {
+                if let Some(timeout) = inner.ping_timeout {
+                    if sent_at.elapsed() > timeout {
+                        log::warn!("ping timed out after {timeout:?}");
+                        return RttAction::PingTimeout;
+                    }
+                }
+                return RttAction::None;
+            }
             RttState::Waiting { next } => {
-                if *next > Instant::now() {
-                    return None;
+                if next > Instant::now() {
+                    return RttAction::None;
                 }
             }
         }
 
         let nonce = rand::random();
-        *state = RttState::AwaitingPong {
+        inner.state = RttState::AwaitingPong {
             sent_at: Instant::now(),
             nonce,
         };
         log::debug!("sending ping {nonce}");
-        Some(Frame::ping(nonce))
+        RttAction::SendPing(Frame::ping(nonce))
     }
 
     pub(crate) fn handle_pong(&mut self, received_nonce: u32) -> Action {
@@ -98,6 +117,7 @@ impl quickcheck::Arbitrary for Rtt {
 struct RttInner {
     state: RttState,
     rtt: Option<Duration>,
+    ping_timeout: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -107,6 +127,13 @@ impl quickcheck::Arbitrary for RttInner {
             state: RttState::arbitrary(g),
             rtt: if bool::arbitrary(g) {
                 Some(Duration::arbitrary(g))
+            } else {
+                None
+            },
+            ping_timeout: if bool::arbitrary(g) {
+                Some(Duration::from_secs(
+                    <u64 as quickcheck::Arbitrary>::arbitrary(g) % 300 + 1,
+                ))
             } else {
                 None
             },

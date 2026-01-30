@@ -37,6 +37,7 @@ pub use crate::frame::{
     header::{HeaderDecodeError, StreamId},
     FrameDecodeError,
 };
+use web_time::Duration;
 
 const KIB: usize = 1024;
 const MIB: usize = KIB * 1024;
@@ -81,6 +82,7 @@ pub struct Config {
     max_num_streams: usize,
     read_after_close: bool,
     split_send_size: usize,
+    ping_timeout: Option<Duration>,
 }
 
 impl Default for Config {
@@ -90,6 +92,7 @@ impl Default for Config {
             max_num_streams: 512,
             read_after_close: true,
             split_send_size: DEFAULT_SPLIT_SEND_SIZE,
+            ping_timeout: None,
         }
     }
 }
@@ -163,6 +166,15 @@ impl Config {
         self.split_send_size = n;
         self
     }
+
+    /// Set the ping timeout.
+    ///
+    /// If set, the connection will be terminated if a ping is not answered
+    /// within the given duration. By default, no ping timeout is applied.
+    pub fn set_ping_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.ping_timeout = d;
+        self
+    }
 }
 
 // Check that we can safely cast a `usize` to a `u64`.
@@ -191,6 +203,11 @@ impl quickcheck::Arbitrary for Config {
             max_num_streams,
             read_after_close: bool::arbitrary(g),
             split_send_size: g.gen_range(DEFAULT_SPLIT_SEND_SIZE..usize::MAX),
+            ping_timeout: if bool::arbitrary(g) {
+                Some(Duration::from_secs(g.gen_range(1..300)))
+            } else {
+                None
+            },
         }
     }
 }

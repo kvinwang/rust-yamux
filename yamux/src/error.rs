@@ -24,6 +24,8 @@ pub enum ConnectionError {
     Closed,
     /// Too many streams are open, so no further ones can be opened at this time.
     TooManyStreams,
+    /// A ping was not answered within the configured timeout.
+    PingTimeout,
 }
 
 impl std::fmt::Display for ConnectionError {
@@ -36,6 +38,7 @@ impl std::fmt::Display for ConnectionError {
             }
             ConnectionError::Closed => f.write_str("connection is closed"),
             ConnectionError::TooManyStreams => f.write_str("maximum number of streams reached"),
+            ConnectionError::PingTimeout => f.write_str("ping timeout"),
         }
     }
 }
@@ -47,7 +50,8 @@ impl std::error::Error for ConnectionError {
             ConnectionError::Decode(e) => Some(e),
             ConnectionError::NoMoreStreamIds
             | ConnectionError::Closed
-            | ConnectionError::TooManyStreams => None,
+            | ConnectionError::TooManyStreams
+            | ConnectionError::PingTimeout => None,
         }
     }
 }

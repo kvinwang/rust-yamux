@@ -354,6 +354,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
         let id = Id::random();
         log::debug!("new connection: {id} ({mode:?})");
         let socket = frame::Io::new(id, socket).fuse();
+        let ping_timeout = cfg.ping_timeout;
         Active {
             id,
             mode,
@@ -369,7 +370,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             pending_read_frame: None,
             pending_write_frame: None,
             new_outbound_stream_waker: None,
-            rtt: rtt::Rtt::new(),
+            rtt: rtt::Rtt::new(ping_timeout),
             accumulated_max_stream_windows: Default::default(),
         }
     }
@@ -399,9 +400,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                 // Note `next_ping` does not register a waker and thus if not called regularly (idle
                 // connection) no ping is sent. This is deliberate as an idle connection does not
                 // need RTT measurements to increase its stream receive window.
-                if let Some(frame) = self.rtt.next_ping() {
-                    self.socket.start_send_unpin(frame.into())?;
-                    continue;
+                match self.rtt.next_ping() {
+                    rtt::RttAction::SendPing(frame) => {
+                        self.socket.start_send_unpin(frame.into())?;
+                        continue;
+                    }
+                    rtt::RttAction::PingTimeout => {
+                        return Poll::Ready(Err(ConnectionError::PingTimeout));
+                    }
+                    rtt::RttAction::None => {}
                 }
 
                 // Privilege pending `Pong` and `GoAway` `Frame`s
