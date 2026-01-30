@@ -29,6 +29,7 @@ use cleanup::Cleanup;
 use closing::Closing;
 use futures::stream::SelectAll;
 use futures::{channel::mpsc, future::Either, prelude::*, sink::SinkExt, stream::Fuse};
+use std::pin::Pin;
 use nohash_hasher::IntMap;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -296,6 +297,7 @@ struct Active<T> {
     new_outbound_stream_waker: Option<Waker>,
 
     rtt: rtt::Rtt,
+    ping_timeout_delay: Option<Pin<Box<futures_timer::Delay>>>,
 
     /// A stream's `max_stream_receive_window` can grow beyond [`DEFAULT_CREDIT`], see
     /// [`Stream::next_window_update`]. This field is the sum of the bytes by which all streams'
@@ -371,6 +373,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             pending_write_frame: None,
             new_outbound_stream_waker: None,
             rtt: rtt::Rtt::new(ping_timeout),
+            ping_timeout_delay: None,
             accumulated_max_stream_windows: Default::default(),
         }
     }
@@ -396,12 +399,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Stream>> {
         loop {
+            // Check ping timeout delay if set.
+            if let Some(delay) = self.ping_timeout_delay.as_mut() {
+                if delay.as_mut().poll(cx).is_ready() {
+                    // Delay fired. Check if we are still awaiting pong.
+                    if self.rtt.is_awaiting_pong() {
+                        return Poll::Ready(Err(ConnectionError::PingTimeout));
+                    }
+                    // Pong was received in the meantime, clear the delay.
+                    self.ping_timeout_delay = None;
+                }
+            }
+
             if self.socket.poll_ready_unpin(cx).is_ready() {
                 // Note `next_ping` does not register a waker and thus if not called regularly (idle
                 // connection) no ping is sent. This is deliberate as an idle connection does not
                 // need RTT measurements to increase its stream receive window.
                 match self.rtt.next_ping() {
                     rtt::RttAction::SendPing(frame) => {
+                        // Set a timer to wake us when the ping timeout expires.
+                        if let Some(timeout) = self.config.ping_timeout {
+                            self.ping_timeout_delay =
+                                Some(Box::pin(futures_timer::Delay::new(timeout)));
+                        }
                         self.socket.start_send_unpin(frame.into())?;
                         continue;
                     }
@@ -770,6 +790,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
     fn on_ping(&mut self, frame: &Frame<Ping>) -> Action {
         let stream_id = frame.header().stream_id();
         if frame.header().flags().contains(header::ACK) {
+            self.ping_timeout_delay = None;
             return self.rtt.handle_pong(frame.nonce());
         }
         if stream_id == CONNECTION_ID || self.streams.contains_key(&stream_id) {

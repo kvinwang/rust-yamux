@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::task;
 use tokio_util::compat::TokioAsyncReadCompatExt;
+use std::time::Duration;
 use yamux::{Config, Connection, ConnectionError, Mode};
 
 #[test]
@@ -328,4 +329,47 @@ fn close_through_drop_of_stream_propagates_to_remote() {
         Ok::<(), std::io::Error>(())
     })
     .unwrap();
+}
+
+#[test]
+fn ping_timeout_fires_when_peer_is_unresponsive() {
+    let _ = env_logger::try_init();
+
+    Runtime::new().unwrap().block_on(async {
+        let mut cfg = Config::default();
+        cfg.set_ping_timeout(Some(Duration::from_millis(500)));
+
+        let (listener, addr) = bind(None).await.unwrap();
+
+        let server_handle = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Keep the TCP connection alive but never respond to yamux frames.
+            // This simulates a peer that has become unresponsive.
+            let _socket = stream;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap().compat();
+        let mut client = Connection::new(socket, cfg, Mode::Client);
+
+        // Drive the connection until we get a ping timeout error.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match future::poll_fn(|cx| client.poll_next_inbound(cx)).await {
+                    Some(Ok(_stream)) => continue,
+                    Some(Err(e)) => break e,
+                    None => panic!("connection closed without error"),
+                }
+            }
+        })
+        .await
+        .expect("test timed out");
+
+        assert!(
+            matches!(result, ConnectionError::PingTimeout),
+            "expected PingTimeout, got: {result}",
+        );
+
+        server_handle.abort();
+    });
 }

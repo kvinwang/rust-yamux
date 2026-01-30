@@ -103,6 +103,11 @@ impl Rtt {
     pub(crate) fn get(&self) -> Option<Duration> {
         self.0.lock().rtt
     }
+
+    /// Returns `true` if we are waiting for a pong response.
+    pub(crate) fn is_awaiting_pong(&self) -> bool {
+        matches!(self.0.lock().state, RttState::AwaitingPong { .. })
+    }
 }
 
 #[cfg(test)]
